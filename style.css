@@ -11,6 +11,14 @@
 .adm-side .brand{padding:0 24px 22px;border-bottom:1px solid rgba(255,255,255,.1)}
 .adm-side .brand .f-logo{color:#fff;font-size:20px;letter-spacing:.28em}
 .adm-side .brand span{font:500 9px/1 var(--sans);letter-spacing:.4em;text-transform:uppercase;color:var(--gold-soft)}
+/* logo (same files + proportions as the storefront footer) */
+.adm-side .brand-logo{display:flex;align-items:center;margin:0 0 12px;text-decoration:none}
+.adm-side .brand-logo img{display:block;width:auto;max-width:100%}
+.adm-side .brand-mark{height:46px}
+.adm-side .brand-word{height:31px;transform:translateY(3px)}
+.adm-side .brand-fallback{display:none}
+.adm-side .brand.no-logo .brand-logo{display:none}
+.adm-side .brand.no-logo .brand-fallback{display:block;margin-bottom:6px}
 .adm-nav{margin-top:14px;flex:1}
 .adm-nav button{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:11px 24px;font:500 12px/1 var(--sans);letter-spacing:.06em;color:rgba(255,255,255,.72);border-left:2px solid transparent;transition:all .25s}
 .adm-nav button:hover{color:#fff;background:rgba(var(--champagne-rgb),.06)}
@@ -155,5 +163,5 @@
 @media(max-width:1020px){
   .adm-grid-2,.adm-grid-3{grid-template-columns:1fr}
 }
-@media(max-width:1020px){.adm-shell{grid-template-columns:1fr}.adm-side{position:static;height:auto;flex-direction:row;align-items:center;flex-wrap:wrap;padding:14px}.adm-side .brand{border:0;padding:0 14px}.adm-nav{display:flex;overflow-x:auto;margin:0}.adm-nav button{white-space:nowrap;padding:10px 12px;border-left:0;border-bottom:2px solid transparent}.adm-nav button.active{border-left:0;border-bottom-color:var(--gold-soft)}.adm-main{padding:24px 16px}.adm-cards{grid-template-columns:1fr}}
+@media(max-width:1020px){.adm-shell{grid-template-columns:1fr}.adm-side{position:static;height:auto;flex-direction:row;align-items:center;flex-wrap:wrap;padding:14px}.adm-side .brand{border:0;padding:0 14px}.adm-side .brand-logo{margin:0 0 6px}.adm-side .brand-mark{height:34px}.adm-side .brand-word{height:23px}.adm-nav{display:flex;overflow-x:auto;margin:0}.adm-nav button{white-space:nowrap;padding:10px 12px;border-left:0;border-bottom:2px solid transparent}.adm-nav button.active{border-left:0;border-bottom-color:var(--gold-soft)}.adm-main{padding:24px 16px}.adm-cards{grid-template-columns:1fr}}
 @media print{.adm-side,.adm-top,.adm-btn{display:none!important}}

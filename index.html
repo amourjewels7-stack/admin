@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..700;1,9..144,300..700&family=Karla:ital,wght@0,200..800;1,200..800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="second.css">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=20261128">
 <link rel="stylesheet" href="theme-atelier.css?v=20260923">
 <link rel="icon" type="image/x-icon" href="favicon.png">
 </head>
@@ -58,7 +58,12 @@
 <div class="adm-shell" id="admShell" hidden>
   <aside class="adm-side">
     <div class="brand">
-      <div class="f-logo">AMOUR</div>
+      <!-- Same logo files as the storefront (S3). If they ever fail to load, the text name below takes over. -->
+      <a class="brand-logo" id="admBrandLink" href="#" aria-label="Amour Jewels — Admin Console, go to dashboard">
+        <img class="brand-mark" src="https://amourbucket-media.s3.ap-south-1.amazonaws.com/logo-mark.png" alt="" width="343" height="363" onerror="this.closest('.brand').classList.add('no-logo')">
+        <img class="brand-word" src="https://amourbucket-media.s3.ap-south-1.amazonaws.com/logo-word.png" alt="Amour Jewels" width="343" height="141" onerror="this.closest('.brand').classList.add('no-logo')">
+      </a>
+      <div class="f-logo brand-fallback">AMOUR</div>
       <span>Admin Console</span>
     </div>
     <nav class="adm-nav" id="admNav">
@@ -68,6 +73,7 @@
       <button data-sec="categories">Categories</button>
       <button data-sec="inventory">Inventory</button>
       <button data-sec="customers">Customers</button>
+      <button data-sec="marketing">Marketing</button>
       <button data-sec="reviews">Reviews</button>
       <button data-sec="returns">Returns &amp; Refunds</button>
       <button data-sec="coupons">Coupons</button>
@@ -98,6 +104,7 @@
     <section class="adm-sec" data-sec="categories"></section>
     <section class="adm-sec" data-sec="inventory"></section>
     <section class="adm-sec" data-sec="customers"></section>
+    <section class="adm-sec" data-sec="marketing"></section>
     <section class="adm-sec" data-sec="reviews"></section>
     <section class="adm-sec" data-sec="returns"></section>
     <section class="adm-sec" data-sec="coupons"></section>
@@ -110,6 +117,6 @@
 </div>
 
 <script src="config.js"></script>
-<script src="main.js?v=20261106" defer></script>
+<script src="main.js?v=20261128" defer></script>
 </body>
 </html>

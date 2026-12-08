@@ -50,6 +50,12 @@ async function api(path, opts) {
   let data = null;
   const text = await res.text();
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+  /* Spring answers an expired or revoked token with a bare 403 "Forbidden"; a signed-in admin who merely lacks a role
+     gets {"error":"Unauthorized access."} instead. The first means "sign in again". */
+  if (res.status === 403 && !opts.noAuthRedirect && !(data && typeof data === 'object' && data.error === 'Unauthorized access.')) {
+    signOut('Your session has ended — please sign in again.');
+    throw new ApiError('Session ended', 401);
+  }
   if (!res.ok) {
     const msg = (data && (data.error || data.message)) || (typeof data === 'string' && data) || ('Request failed (' + res.status + ')');
     throw new ApiError(msg, res.status);
@@ -1065,12 +1071,13 @@ async function renderEmails(el) {
     <span class="pill">${items.length} shown</span>
   </div>
   ${items.length ? tbl(['To', 'Subject', 'Attempts', 'Created', 'Last problem', 'Status', 'Actions'], items.map(m => tr([
-    esc(m.to), esc(m.subject), m.attempts, dtime(m.createdAt), '<span style="display:block;max-width:260px">' + esc(m.lastError || '—') + '</span>',
+    esc(m.to), esc(m.subject) + (isMarketingMail(m) ? ' ' + chip('Marketing', 'info') : ''), m.attempts, dtime(m.createdAt), '<span style="display:block;max-width:260px">' + esc(m.lastError || '—') + '</span>',
     chip(m.status, m.status === 'SENT' ? 'ok' : m.status === 'FAILED' ? 'bad' : 'warn'),
     m.status === 'FAILED' ? `<button class="adm-btn dark" data-retry="${esc(m.id)}">Retry</button>` : '—']))) : '<p class="adm-note">Nothing here.</p>'}`;
   el.querySelector('#emF').addEventListener('change', e => { el.dataset.f = e.target.value; renderEmails(el); });
   el.querySelectorAll('[data-retry]').forEach(b => b.addEventListener('click', async () => {
-    const done = await act(b, () => api('/api/admin/emails/' + encodeURIComponent(b.dataset.retry) + '/retry', { method: 'POST' }), 'Queued for another attempt');
+    const m = items.find(x => x.id === b.dataset.retry);
+    const done = await act(b, () => retryEmail(m), null);          /* marketing e-mails are re-checked for consent first */
     if (done) renderEmails(el);
   }));
 }
@@ -1128,16 +1135,253 @@ async function renderTeam(el) {
 }
 
 /* ============================================================
+   MARKETING E-MAILS
+   What this screen can honestly show comes from two things the backend already exposes:
+     • customers   GET /api/admin/customers   → who has opted in (marketingConsent) and has an e-mail
+     • e-mail queue GET /api/admin/emails       → what was actually sent / waiting / failed
+   Rules it helps you keep (India's DPDP Act / good practice):
+     • marketing goes ONLY to customers who opted in — never to everyone;
+     • a failed marketing e-mail is never re-sent to someone who has since opted out;
+     • nobody should be mailed again and again — the "repeat check" watches for it.
+   ============================================================ */
+const isSuper = () => (session.profile.roles || []).join(' ').indexOf('SUPER_ADMIN') > -1;
+
+/* The e-mail queue has no "type" column, so marketing e-mails are recognised by their SUBJECT.
+   Add a pattern here whenever you start sending a new kind of marketing e-mail. */
+const MARKETING_SUBJECT_PATTERNS = [
+  /cart is waiting/i, /left (something|items?) (behind|in)/i, /new (arrivals?|collection)/i,
+  /\b\d{1,2}% off\b/i, /\boffers?\b/i, /newsletter/i, /\bsale\b/i
+];
+const isMarketingMail = m => MARKETING_SUBJECT_PATTERNS.some(re => re.test(String((m && m.subject) || '')));
+
+const canMail = c => !!(c && c.email && String(c.email).trim());
+const optedIn = c => canMail(c) && !!c.marketingConsent;
+
+/* every customer, 100 at a time (cached for 30 s) */
+let _custCache = null;
+async function allCustomers(force) {
+  if (!force && _custCache && Date.now() - _custCache.at < 30000) return _custCache.list;
+  let list = [], page = 0, total = Infinity;
+  while (list.length < total && page < 50) {
+    const d = await api('/api/admin/customers?page=' + page + '&size=100');
+    const got = d.items || [];
+    total = d.total != null ? d.total : got.length;
+    list = list.concat(got);
+    if (!got.length) break;
+    page++;
+  }
+  _custCache = { at: Date.now(), list };
+  return list;
+}
+/* e-mails of one status, newest first (the backend sends at most 100 per page) */
+async function mailsByStatus(status, maxPages) {
+  let all = [], page = 0;
+  while (page < maxPages) {
+    const d = await api('/api/admin/emails?status=' + status + '&page=' + page + '&size=100');
+    const got = pageItems(d);
+    all = all.concat(got);
+    if ((d && d.last === true) || got.length < 100) break;
+    page++;
+  }
+  return all;
+}
+
+/* A stored marketing e-mail must never reach someone who has since opted out, so a retry first re-checks consent. */
+async function retryEmail(m) {
+  if (isMarketingMail(m)) {
+    let c = null;
+    try {
+      const d = await api('/api/admin/customers?page=0&size=5&q=' + encodeURIComponent(m.to));
+      c = (d.items || []).find(x => String(x.email || '').toLowerCase() === String(m.to || '').toLowerCase());
+    } catch (e) {
+      if (e.status === 401) throw e;
+      throw new Error('Could not check this customer’s consent, so the e-mail was NOT re-sent.');
+    }
+    if (!c) throw new Error('No customer account found for ' + m.to + ' — not re-sent.');
+    if (!c.marketingConsent) throw new Error(m.to + ' has not opted in to marketing e-mails — not re-sent.');
+  }
+  await api('/api/admin/emails/' + encodeURIComponent(m.id) + '/retry', { method: 'POST' });
+  toast('Queued for another attempt');
+  return true;
+}
+
+/* CSV that opens correctly in Excel (UTF-8 marker) and cannot run formulas (=, +, -, @ at the start of a cell) */
+function downloadCsvSafe(name, rows) {
+  const cell = v => { let s = String(v == null ? '' : v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\uFEFF' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+async function renderMarketing(el) {
+  const tab = el.dataset.tab || 'audience';
+  el.dataset.tab = tab;
+  el.innerHTML = `
+  <div class="adm-tabbar">
+    <button data-mtab="audience" class="${tab === 'audience' ? 'active' : ''}">Audience</button>
+    <button data-mtab="activity" class="${tab === 'activity' ? 'active' : ''}">Sent &amp; queued</button>
+  </div>
+  <div id="mkBody"></div>`;
+  el.querySelectorAll('[data-mtab]').forEach(b => b.addEventListener('click', () => { el.dataset.tab = b.dataset.mtab; renderMarketing(el); }));
+  const body = el.querySelector('#mkBody');
+  if (tab === 'audience') await mkAudience(el, body); else await mkActivity(el, body);
+}
+
+/* ---------- tab 1: who can be e-mailed ---------- */
+const MK_FILTERS = [['optin', 'Opted in'], ['no', 'Not opted in'], ['unverified', 'Opted in, e-mail not verified'], ['phone', 'No e-mail (phone only)'], ['all', 'Everyone']];
+
+async function mkAudience(el, body) {
+  loading(body);
+  let list;
+  try { list = await allCustomers(true); }
+  catch (e) { if (e.status !== 401) failBox(body, e, () => mkAudience(el, body)); return; }
+
+  const total = list.length, withEmail = list.filter(canMail).length, opted = list.filter(optedIn).length;
+  const unverified = list.filter(c => optedIn(c) && !c.emailVerified).length;
+  body.innerHTML = `
+  <div class="kpis">
+    ${kpi('Customers', total, 'all accounts')}
+    ${kpi('Can be e-mailed', withEmail, pct(withEmail, total) + '% have an e-mail address')}
+    ${kpi('Opted in', opted, pct(opted, withEmail) + '% of those with e-mail')}
+    ${kpi('Opted in, not verified', unverified, unverified ? 'e-mail address never confirmed' : 'all confirmed', unverified > 0)}
+    ${kpi('Phone-only', total - withEmail, 'cannot receive e-mail')}
+  </div>
+  <div class="adm-alert"><span>✉️</span><div>Marketing e-mails go <b>only to customers who opted in</b> — by the tick box at sign-up or the switch in Settings → Notifications. Order and delivery updates are not marketing and are sent to everyone. Every marketing e-mail must carry an unsubscribe link.</div></div>
+  <div class="adm-toolbar">
+    <div class="adm-searchbar"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+      <input id="mkQ" placeholder="Search name, e-mail or phone…" value="${esc(el.dataset.mq || '')}"></div>
+    <select id="mkF" aria-label="Show">${MK_FILTERS.map(([v, t]) => `<option value="${v}" ${(el.dataset.mf || 'optin') === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <span class="pill" id="mkCount"></span>
+    <button class="adm-btn" id="mkExp" ${isSuper() ? '' : 'disabled title="Only a super admin can export the list"'}>Export opted-in (CSV)</button>
+    <button class="adm-btn" id="mkExpV" ${isSuper() ? '' : 'disabled title="Only a super admin can export the list"'}>Export verified only</button>
+  </div>
+  <div id="mkList"></div>
+  <p class="adm-note">Footer newsletter sign-ups are not listed here: the admin API does not expose them yet.${isSuper() ? '' : ' Exporting the list is limited to super admins.'}</p>`;
+
+  const draw = () => {
+    const f = el.dataset.mf || 'optin', q = (el.dataset.mq || '').trim().toLowerCase();
+    const match = c => f === 'all' ? true : f === 'optin' ? optedIn(c) : f === 'no' ? (canMail(c) && !c.marketingConsent)
+      : f === 'unverified' ? (optedIn(c) && !c.emailVerified) : !canMail(c);
+    const rows = list.filter(match).filter(c => !q || [c.name, c.email, c.phone].some(v => String(v || '').toLowerCase().includes(q)));
+    const pages = Math.max(1, Math.ceil(rows.length / 25));
+    const page = Math.min(+(el.dataset.mp || 0), pages - 1);
+    const slice = rows.slice(page * 25, page * 25 + 25);
+    body.querySelector('#mkCount').textContent = rows.length + ' customer' + (rows.length === 1 ? '' : 's');
+    body.querySelector('#mkList').innerHTML = (slice.length ? tbl(['Customer', 'Phone', 'E-mail', 'Marketing', 'Joined', 'Actions'], slice.map((c, i) => `<tr>
+      <td><b>${esc(c.name || '—')}</b><br><span class="pill">${esc(c.email || 'no e-mail')}</span></td>
+      <td>${esc(c.phone || '—')}</td>
+      <td>${!canMail(c) ? '—' : c.emailVerified ? chip('Verified', 'ok') : chip('Not verified', 'warn')}</td>
+      <td>${optedIn(c) ? chip('Opted in', 'ok') : c.marketingConsent ? chip('Opted in · no e-mail', 'warn') : '—'}</td>
+      <td>${dshort(c.joinedAt)}</td>
+      <td><div class="adm-row-actions"><button class="adm-btn dark" data-mview="${i}">View</button></div></td></tr>`))
+      : '<p class="adm-note">Nobody matches this view.</p>') + `
+      <div class="adm-toolbar" style="margin-top:12px">
+        <button class="adm-btn" id="mkPrev" ${page <= 0 ? 'disabled' : ''}>← Previous</button>
+        <span class="pill">Page ${page + 1} of ${pages}</span>
+        <button class="adm-btn" id="mkNext" ${page + 1 >= pages ? 'disabled' : ''}>Next →</button>
+      </div>`;
+    body.querySelectorAll('[data-mview]').forEach(b => b.addEventListener('click', () => customerModal(slice[+b.dataset.mview])));
+    body.querySelector('#mkPrev').addEventListener('click', () => { el.dataset.mp = page - 1; draw(); });
+    body.querySelector('#mkNext').addEventListener('click', () => { el.dataset.mp = page + 1; draw(); });
+  };
+  const qi = body.querySelector('#mkQ');
+  qi.addEventListener('input', debounce(() => { el.dataset.mq = qi.value; el.dataset.mp = 0; draw(); }, 200));
+  body.querySelector('#mkF').addEventListener('change', e => { el.dataset.mf = e.target.value; el.dataset.mp = 0; draw(); });
+
+  const exportList = verifiedOnly => {
+    if (!isSuper()) { toast('Only a super admin can export the list.'); return; }
+    const rows = list.filter(c => optedIn(c) && (!verifiedOnly || c.emailVerified));
+    if (!rows.length) { toast('There is nobody to export.'); return; }
+    if (!confirmBox('Export ' + rows.length + ' opted-in customer' + (rows.length === 1 ? '' : 's') + '?\n\n' +
+      '• Use this file only for Amour Jewels’ own marketing.\n• Every e-mail must include an unsubscribe link.\n• Export again before each send, so anyone who has opted out since is left out.')) return;
+    downloadCsvSafe('amour-marketing-optin-' + new Date().toISOString().slice(0, 10) + '.csv',
+      [['name', 'email', 'email_verified', 'joined']].concat(rows.map(c => [c.name || '', c.email, c.emailVerified ? 'yes' : 'no', c.joinedAt || ''])));
+    toast(rows.length + ' opted-in customers exported');
+  };
+  body.querySelector('#mkExp').addEventListener('click', () => exportList(false));
+  body.querySelector('#mkExpV').addEventListener('click', () => exportList(true));
+  draw();
+}
+
+/* ---------- tab 2: what was actually sent ---------- */
+/* Customers who got 2+ marketing e-mails inside any 24-hour window (sliding). Catches a job that keeps re-sending. */
+function repeatSends(sent) {
+  const byTo = {};
+  sent.filter(isMarketingMail).forEach(m => {
+    const k = String(m.to || '').toLowerCase();
+    (byTo[k] = byTo[k] || []).push(new Date(m.sentAt || m.createdAt).getTime());
+  });
+  const out = [];
+  Object.keys(byTo).forEach(k => {
+    const t = byTo[k].sort((a, b) => a - b);
+    let best = 1;
+    for (let i = 0, j = 0; i < t.length; i++) { while (t[i] - t[j] > 864e5) j++; best = Math.max(best, i - j + 1); }
+    if (best >= 2) out.push({ to: k, in24h: best, total: t.length, first: t[0], last: t[t.length - 1] });
+  });
+  return out.sort((a, b) => b.in24h - a.in24h || b.total - a.total);
+}
+
+async function mkActivity(el, body) {
+  loading(body);
+  let sent, waiting, failed;
+  try { [sent, waiting, failed] = await Promise.all([mailsByStatus('SENT', 5), mailsByStatus('PENDING', 1), mailsByStatus('FAILED', 1)]); }
+  catch (e) {
+    if (e.status === 404 || e.status === 405) { body.innerHTML = '<div class="adm-alert"><span>ℹ️</span><div>The e-mail queue is not switched on in this backend version, so there is nothing to show here yet.</div></div>'; return; }
+    if (e.status !== 401) failBox(body, e, () => mkActivity(el, body)); return;
+  }
+  const mSent = sent.filter(isMarketingMail), mWait = waiting.filter(isMarketingMail), mFail = failed.filter(isMarketingMail);
+  const reached = new Set(mSent.map(m => String(m.to || '').toLowerCase())).size;
+  const repeats = repeatSends(sent);
+  const scanned = sent.length >= 500 ? 'the latest 500 sent e-mails' : 'the ' + sent.length + ' e-mails sent in the last 14 days';
+
+  const rep = repeats.length
+    ? `<div class="adm-alert bad"><span>⚠️</span><div><b>${repeats.length} customer${repeats.length === 1 ? '' : 's'} received 2 or more marketing e-mails within 24 hours</b> (checked ${scanned}).
+        This usually means a reminder job is re-sending to the same person. Ask your developer to record when a reminder was sent and skip anyone already reminded.
+        ${tbl(['Customer', 'Most in 24 h', 'Total', 'First', 'Latest'], repeats.slice(0, 8).map(r => tr([esc(r.to), '<b>' + r.in24h + '</b>', r.total, dtime(r.first), dtime(r.last)])))}</div></div>`
+    : `<div class="adm-alert ok"><span>✓</span><div><b>No repeat sending found.</b> Nobody received more than one marketing e-mail in any 24-hour window (checked ${scanned}).</div></div>`;
+
+  const f = el.dataset.ms || 'ALL';
+  const pool = (f === 'SENT' ? mSent : f === 'PENDING' ? mWait : f === 'FAILED' ? mFail : [].concat(mFail, mWait, mSent))
+    .slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  body.innerHTML = `
+  <div class="kpis">
+    ${kpi('Marketing sent', mSent.length, 'last 14 days')}
+    ${kpi('Customers reached', reached, 'different people')}
+    ${kpi('Waiting / retrying', mWait.length, mWait.length ? 'in the queue now' : 'nothing waiting')}
+    ${kpi('Failed', mFail.length, mFail.length ? 'needs a look' : 'none', mFail.length > 0)}
+  </div>
+  ${rep}
+  <div class="adm-toolbar">
+    <select id="mkS" aria-label="Status">${[['ALL', 'All marketing e-mails'], ['SENT', 'Sent'], ['PENDING', 'Waiting / retrying'], ['FAILED', 'Failed']].map(([v, t]) => `<option value="${v}" ${f === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <span class="pill">${pool.length} e-mail${pool.length === 1 ? '' : 's'}</span>
+    <button class="adm-btn" id="mkRef">Refresh</button>
+  </div>
+  ${pool.length ? tbl(['To', 'Subject', 'Created', 'Sent', 'Status', 'Actions'], pool.slice(0, 100).map(m => tr([
+    esc(m.to), esc(m.subject), dtime(m.createdAt), m.sentAt ? dtime(m.sentAt) : '—',
+    chip(m.status, m.status === 'SENT' ? 'ok' : m.status === 'FAILED' ? 'bad' : 'warn'),
+    m.status === 'FAILED' ? `<button class="adm-btn dark" data-mretry="${esc(m.id)}">Retry</button>` : '—']))) : '<p class="adm-note">No marketing e-mails in this view.</p>'}
+  <p class="adm-note">Marketing e-mails are recognised by their subject line (the queue has no “type” column) — the list of patterns is <code>MARKETING_SUBJECT_PATTERNS</code> in main.js. Retrying a failed marketing e-mail first re-checks that the customer is still opted in.${pool.length > 100 ? ' Showing the newest 100.' : ''}</p>`;
+  body.querySelector('#mkS').addEventListener('change', e => { el.dataset.ms = e.target.value; mkActivity(el, body); });
+  body.querySelector('#mkRef').addEventListener('click', () => mkActivity(el, body));
+  body.querySelectorAll('[data-mretry]').forEach(b => b.addEventListener('click', async () => {
+    const m = failed.find(x => x.id === b.dataset.mretry);
+    const done = await act(b, () => retryEmail(m), null);
+    if (done) mkActivity(el, body);
+  }));
+}
+
+/* ============================================================
    SECTION ROUTER
    ============================================================ */
 const SEC_TITLES = {
   dash: 'Dashboard', orders: 'Orders', products: 'Products', categories: 'Categories', inventory: 'Inventory',
-  customers: 'Customers', reviews: 'Reviews', returns: 'Returns & Refunds', coupons: 'Coupons',
+  customers: 'Customers', marketing: 'Marketing E-mails', reviews: 'Reviews', returns: 'Returns & Refunds', coupons: 'Coupons',
   messages: 'Customer Messages', shipping: 'Shipping', gst: 'GST & Invoicing', emails: 'Email Queue', team: 'Team Management'
 };
 const RENDERERS = {
   dash: renderDash, orders: renderOrders, products: renderProducts, categories: renderCategories, inventory: renderInventory,
-  customers: renderCustomers, reviews: renderReviews, returns: renderReturns, coupons: renderCoupons,
+  customers: renderCustomers, marketing: renderMarketing, reviews: renderReviews, returns: renderReturns, coupons: renderCoupons,
   messages: renderMessages, shipping: renderShipping, gst: renderGST, emails: renderEmails, team: renderTeam
 };
 function renderSection(key) {
@@ -1265,6 +1509,7 @@ function openPanel() {
   if (!panelBound) {
     panelBound = true;
     document.querySelectorAll('#admNav button').forEach(b => b.addEventListener('click', () => renderSection(b.dataset.sec)));
+    document.getElementById('admBrandLink').addEventListener('click', e => { e.preventDefault(); renderSection('dash'); });
     document.getElementById('admLogout').addEventListener('click', async () => {
       try { await api('/api/admin/auth/logout', { method: 'POST' }); } catch(e){} 
       signOut('Logged out securely.');
